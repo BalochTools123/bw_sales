@@ -474,6 +474,8 @@
             </div>
         </div>
 
+        <div id="sourceWarningBanner" style="display: none; background: #fef2f2; color: #991b1b; border-bottom: 1px solid #fecaca; padding: 12px 28px; font-size: 14px; font-weight: 600;"></div>
+
         <!-- Top Statistics Grid -->
         <div class="stats-grid">
             <div class="stat-card">
@@ -633,11 +635,79 @@
             }
         };
 
-        // In-memory cache for 0ms instantaneous shop toggling
+        // In-memory cache + per-shop request tracking
         const cache = {
             main: null,
             home: null
         };
+        const metaCache = {
+            main: { exportedAt: '', sourceWarning: null },
+            home: { exportedAt: '', sourceWarning: null }
+        };
+        const activeControllers = { main: null, home: null };
+        const fetchTokens = { main: 0, home: 0 };
+        const lastFetchAt = { main: 0, home: 0 };
+
+        // IndexedDB persistent cache so repeat visits render instantly (<50ms)
+        const IDB_NAME = 'bt_sales_cache_v1';
+        const IDB_STORE = 'shops';
+        let idbPromise = null;
+
+        function openCacheDb() {
+            if (!('indexedDB' in window)) return Promise.resolve(null);
+            if (idbPromise) return idbPromise;
+            idbPromise = new Promise((resolve) => {
+                try {
+                    const req = indexedDB.open(IDB_NAME, 1);
+                    req.onupgradeneeded = () => {
+                        const db = req.result;
+                        if (!db.objectStoreNames.contains(IDB_STORE)) {
+                            db.createObjectStore(IDB_STORE, { keyPath: 'shopKey' });
+                        }
+                    };
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => resolve(null);
+                } catch (_) {
+                    resolve(null);
+                }
+            });
+            return idbPromise;
+        }
+
+        async function readIdbCache(shopKey) {
+            const db = await openCacheDb();
+            if (!db) return null;
+            return new Promise((resolve) => {
+                try {
+                    const tx = db.transaction(IDB_STORE, 'readonly');
+                    const req = tx.objectStore(IDB_STORE).get(shopKey);
+                    req.onsuccess = () => resolve(req.result || null);
+                    req.onerror = () => resolve(null);
+                } catch (_) {
+                    resolve(null);
+                }
+            });
+        }
+
+        async function writeIdbCache(shopKey, payload) {
+            const db = await openCacheDb();
+            if (!db) return;
+            try {
+                const tx = db.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put({ shopKey, ...payload, savedAt: Date.now() });
+            } catch (_) {
+                // Best-effort persistent cache
+            }
+        }
+
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
 
         // URL-aware default: /bw_sales/ defaults to Home Shop, /bt_sales/ defaults to Main Shop
         const isBwSalesUrl = window.location.pathname.toLowerCase().includes('bw_sales');
@@ -665,12 +735,19 @@
             return pkrFormatter.format(amount || 0);
         }
 
+        function toLocalDateInputValue(d) {
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        }
+
         function initDateFilters() {
             const today = new Date();
             const lastWeek = new Date(today);
             lastWeek.setDate(today.getDate() - 7);
-            document.getElementById('endDate').valueAsDate = today;
-            document.getElementById('startDate').valueAsDate = lastWeek;
+            document.getElementById('endDate').value = toLocalDateInputValue(today);
+            document.getElementById('startDate').value = toLocalDateInputValue(lastWeek);
         }
 
         function resetFilters() {
@@ -682,22 +759,32 @@
         /**
          * Switch between shops INSTANTLY:
          * 1. Updates UI highlights immediately
-         * 2. If cached, renders in 0ms
+         * 2. If cached (memory or IndexedDB), renders in <50ms
          * 3. Syncs fresh data in the background
          */
-        function switchShop(shopKey) {
+        async function switchShop(shopKey) {
             if (!SHOPS[shopKey] || shopKey === currentShop) return;
             currentShop = shopKey;
             sessionStorage.setItem(siteStorageKey, currentShop);
             updateShopUI();
 
             if (cache[shopKey]) {
-                // ⚡ 0ms INSTANT SWITCH FROM MEMORY CACHE
-                applyShopData(shopKey, cache[shopKey]);
-                // Background refresh quietly
+                applyShopData(shopKey, cache[shopKey], metaCache[shopKey]);
+                fetchShopData(shopKey, true);
+                return;
+            }
+
+            const persisted = await readIdbCache(shopKey);
+            if (currentShop !== shopKey) return;
+            if (persisted && Array.isArray(persisted.records)) {
+                cache[shopKey] = persisted.records;
+                metaCache[shopKey] = {
+                    exportedAt: persisted.exportedAt || '',
+                    sourceWarning: persisted.sourceWarning || null
+                };
+                applyShopData(shopKey, persisted.records, metaCache[shopKey]);
                 fetchShopData(shopKey, true);
             } else {
-                // Initial fetch for this shop
                 fetchShopData(shopKey, false);
             }
         }
@@ -729,11 +816,23 @@
         }
 
         /**
-         * Normalizes records from either compact schema or long schema
+         * Normalizes records from either compact schema or long schema (fast string-based dates, no localeCompare)
          */
-        function parseRecords(payload) {
+        function parsePayload(payload, shopKey) {
             const raw = Array.isArray(payload) ? payload : (payload.sales_records || []);
-            const parsed = [];
+            const exportInfo = (!Array.isArray(payload) && payload.export_info) ? payload.export_info : {};
+            const exportedAt = exportInfo.exported_at || '';
+            const rawSource = String(exportInfo.source_db || exportInfo.database_file || '').trim();
+            const sourceName = rawSource.split(/[\\/]/).pop().toLowerCase();
+            let sourceWarning = null;
+            if (shopKey === 'main' && sourceName === 'inventory.db') {
+                sourceWarning = `⚠️ Warning: Main Shop feed reported source DB "${sourceName}" (expected inventory1.db). Check the shop PC exporter!`;
+            } else if (shopKey === 'home' && sourceName === 'inventory1.db') {
+                sourceWarning = `⚠️ Warning: Home Shop feed reported source DB "${sourceName}" (expected inventory.db). Check the shop PC exporter!`;
+            }
+
+            const parsed = new Array(raw.length);
+            let outIdx = 0;
             const seenIds = new Set();
 
             for (let i = 0; i < raw.length; i++) {
@@ -741,45 +840,59 @@
                 if (r.id !== undefined && seenIds.has(r.id)) continue;
                 if (r.id !== undefined) seenIds.add(r.id);
 
-                const rawCat = String(r.c !== undefined ? r.c : (r.category || 'B')).trim().toUpperCase();
+                const rawCatSource = (r.c !== undefined && r.c !== null) ? r.c : (r.category || 'B');
+                const rawCat = String(rawCatSource).trim().toUpperCase();
                 const cleanCat = (rawCat === 'A' || rawCat === 'C') ? rawCat : 'B';
 
-                const rawDate = String(r.d !== undefined ? r.d : (r.sale_date || '')).trim();
-                const isoDate = rawDate.replace(' ', 'T');
-                const ts = new Date(isoDate).getTime() || new Date(rawDate).getTime() || 0;
+                const rawDate = String(r.d !== undefined && r.d !== null ? r.d : (r.sale_date || '')).trim();
+                const dateOnly = rawDate.length >= 10 ? rawDate.slice(0, 10) : rawDate;
 
-                parsed.push({
+                parsed[outIdx++] = {
                     id: r.id,
-                    product_name: r.p !== undefined ? r.p : (r.product_name || 'Item'),
+                    product_name: (r.p !== undefined && r.p !== null) ? r.p : (r.product_name || 'Item'),
                     quantity: Number(r.q !== undefined ? r.q : r.quantity) || 0,
                     sale_price: Number(r.s !== undefined ? r.s : r.sale_price) || 0,
                     unit_price: Number(r.u !== undefined ? r.u : r.unit_price) || 0,
                     total_price: Number(r.t !== undefined ? r.t : r.total_price) || 0,
                     profit: Number(r.pr !== undefined ? r.pr : r.profit) || 0,
                     sale_date: rawDate,
-                    sold_by: r.sb !== undefined ? r.sb : (r.sold_by || 'Admin'),
-                    category: cleanCat,
-                    timestamp: ts
-                });
+                    date_only: dateOnly,
+                    sold_by: (r.sb !== undefined && r.sb !== null) ? r.sb : (r.sold_by || 'Admin'),
+                    category: cleanCat
+                };
             }
+            parsed.length = outIdx;
 
-            parsed.sort((a, b) => b.sale_date.localeCompare(a.sale_date));
-            return parsed;
+            parsed.sort((a, b) => (a.sale_date < b.sale_date ? 1 : (a.sale_date > b.sale_date ? -1 : 0)));
+            return { records: parsed, exportedAt, sourceWarning };
         }
 
-        function applyShopData(shopKey, records) {
+        function applyShopData(shopKey, records, meta) {
+            if (currentShop !== shopKey) return;
             originalSalesRecords = records;
             const metaEl = document.getElementById('activeShopMeta');
             if (metaEl) {
                 metaEl.textContent = `(${records.length.toLocaleString()} records)`;
             }
 
+            const warnEl = document.getElementById('sourceWarningBanner');
+            if (warnEl) {
+                const warning = meta && meta.sourceWarning;
+                if (warning) {
+                    warnEl.textContent = warning;
+                    warnEl.style.display = 'block';
+                } else {
+                    warnEl.style.display = 'none';
+                }
+            }
+
             if (!document.getElementById('startDate').value) initDateFilters();
             applyDateFilter();
 
             const s = SHOPS[shopKey];
+            const exportLabel = (meta && meta.exportedAt) ? ` • Exported: ${meta.exportedAt}` : '';
             document.getElementById('lastUpdated').textContent =
-                `${s.icon} ${s.name} (${s.urdu}) • Last synchronized: ${new Date().toLocaleTimeString('en-PK')}`;
+                `${s.icon} ${s.name} (${s.urdu})${exportLabel} • Synced: ${new Date().toLocaleTimeString('en-PK')}`;
 
             document.getElementById('loadingOverlay').style.display = 'none';
             document.getElementById('mainContent').style.display = 'block';
@@ -787,47 +900,79 @@
 
         async function fetchShopData(shopKey, isBackground) {
             const shopCfg = SHOPS[shopKey];
-            if (!isBackground) {
+            if (activeControllers[shopKey]) {
+                try { activeControllers[shopKey].abort(); } catch (_) {}
+            }
+            const controller = new AbortController();
+            activeControllers[shopKey] = controller;
+            const token = ++fetchTokens[shopKey];
+            const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+            if (!isBackground && currentShop === shopKey) {
                 if (!cache[shopKey]) {
+                    document.getElementById('loadingOverlay').innerHTML =
+                        '<div class="spinner"></div><div>Loading sales records from cloud...</div>';
                     document.getElementById('loadingOverlay').style.display = 'block';
                     document.getElementById('mainContent').style.display = 'none';
                 }
                 setSyncStatus("Syncing...", false);
+            } else if (isBackground && currentShop === shopKey) {
+                setSyncStatus("Updating...", false);
             }
 
             try {
-                const response = await fetch(`${shopCfg.url}?t=${Date.now()}`);
+                const response = await fetch(`${shopCfg.url}?t=${Date.now()}`, {
+                    signal: controller.signal,
+                    cache: 'no-store'
+                });
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const data = await response.json();
-                const records = parseRecords(data);
-                cache[shopKey] = records;
+                const parsedPayload = parsePayload(data, shopKey);
+
+                if (fetchTokens[shopKey] !== token) return;
+                cache[shopKey] = parsedPayload.records;
+                metaCache[shopKey] = {
+                    exportedAt: parsedPayload.exportedAt,
+                    sourceWarning: parsedPayload.sourceWarning
+                };
+                lastFetchAt[shopKey] = Date.now();
+                writeIdbCache(shopKey, {
+                    records: parsedPayload.records,
+                    exportedAt: parsedPayload.exportedAt,
+                    sourceWarning: parsedPayload.sourceWarning
+                });
 
                 if (currentShop === shopKey) {
-                    applyShopData(shopKey, records);
+                    applyShopData(shopKey, parsedPayload.records, metaCache[shopKey]);
                     setSyncStatus("Live & Synced", true);
                 }
             } catch (err) {
+                if (err && err.name === 'AbortError' && fetchTokens[shopKey] !== token) return;
                 console.error(`Error loading ${shopKey}:`, err);
-                if (currentShop === shopKey) {
+                if (currentShop === shopKey && fetchTokens[shopKey] === token) {
                     if (cache[shopKey]) {
-                        // Still display cached version
-                        applyShopData(shopKey, cache[shopKey]);
+                        applyShopData(shopKey, cache[shopKey], metaCache[shopKey]);
                         setSyncStatus("Offline (Cached)", false);
                     } else {
                         document.getElementById('loadingOverlay').innerHTML =
-                            `<div style="color: #dc2626; font-weight: 600;">⚠️ Failed to load records for ${shopCfg.name}.<br><span style="font-size: 14px; color: #64748b;">Please check your internet connection and refresh.</span></div>`;
+                            `<div style="color: #dc2626; font-weight: 600;">⚠️ Failed to load records for ${escapeHtml(shopCfg.name)}.<br><span style="font-size: 14px; color: #64748b;">Please check your internet connection and refresh.</span></div>`;
                         setSyncStatus("Error", false);
                     }
+                }
+            } finally {
+                clearTimeout(timeoutId);
+                if (activeControllers[shopKey] === controller) {
+                    activeControllers[shopKey] = null;
                 }
             }
         }
 
         function refreshCurrentShop(manual) {
-            fetchShopData(currentShop, !manual ? false : false);
+            fetchShopData(currentShop, Boolean(cache[currentShop]) && !manual);
         }
 
         /**
-         * Ultra-fast Date + Category Filtering using numeric timestamps
+         * Ultra-fast Date + Category Filtering using YYYY-MM-DD string comparison (timezone-safe)
          */
         function applyDateFilter() {
             if (!originalSalesRecords.length) {
@@ -836,16 +981,14 @@
                 return;
             }
 
-            const startVal = document.getElementById('startDate').value;
-            const endVal = document.getElementById('endDate').value;
-            const startDate = startVal ? new Date(startVal).setHours(0, 0, 0, 0) : 0;
-            const endDate = endVal ? new Date(endVal).setHours(23, 59, 59, 999) : Infinity;
+            const startVal = document.getElementById('startDate').value || '0000-01-01';
+            const endVal = document.getElementById('endDate').value || '9999-12-31';
             const category = (document.getElementById('categoryFilter').value || 'All').trim().toUpperCase();
 
             currentFilteredRecords = originalSalesRecords.filter(record => {
-                const rDate = record.timestamp;
+                const d = record.date_only || '';
                 const rCat = record.category;
-                return rDate >= startDate && rDate <= endDate && (category === "ALL" || rCat === category);
+                return d >= startVal && d <= endVal && (category === "ALL" || rCat === category);
             });
 
             renderDashboard();
@@ -952,7 +1095,7 @@
             }
             container.innerHTML = entries.map(([name, data]) => `
                 <div class="user-card">
-                    <h3>👤 ${name}</h3>
+                    <h3>👤 ${escapeHtml(name)}</h3>
                     <div class="user-stat"><span>Sales:</span><span class="currency">${formatCurrency(data.s)}</span></div>
                     <div class="user-stat"><span>Profit:</span><span class="currency">${formatCurrency(data.p)}</span></div>
                     <div class="user-stat"><span>Items:</span><span>${data.i.toLocaleString()}</span></div>
@@ -969,7 +1112,7 @@
             }
             tbody.innerHTML = sorted.map(([name, data]) => `
                 <tr>
-                    <td style="font-weight: 600;">${name}</td>
+                    <td style="font-weight: 600;">${escapeHtml(name)}</td>
                     <td>${data.q.toLocaleString()}</td>
                     <td class="currency">${formatCurrency(data.s)}</td>
                     <td class="currency" style="color: #16a34a;">${formatCurrency(data.p)}</td>
@@ -1010,14 +1153,14 @@
 
             tbody.innerHTML = slice.map(r => `
                 <tr>
-                    <td style="color: #64748b; font-size: 13px;">${r.sale_date}</td>
-                    <td style="font-weight: 600; color: #0f172a;">${r.product_name}</td>
+                    <td style="color: #64748b; font-size: 13px;">${escapeHtml(r.sale_date)}</td>
+                    <td style="font-weight: 600; color: #0f172a;">${escapeHtml(r.product_name)}</td>
                     <td>${r.quantity}</td>
                     <td class="currency">${formatCurrency(r.unit_price)}</td>
                     <td class="currency" style="font-weight: 700;">${formatCurrency(r.total_price)}</td>
                     <td class="currency" style="color: #16a34a;">${formatCurrency(r.profit)}</td>
-                    <td><span style="background: #e2e8f0; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600;">${r.sold_by}</span></td>
-                    <td><span style="font-weight: 700; color: ${r.category === 'A' ? '#2563eb' : r.category === 'C' ? '#d97706' : '#16a34a'}">${r.category}</span></td>
+                    <td><span style="background: #e2e8f0; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600;">${escapeHtml(r.sold_by)}</span></td>
+                    <td><span style="font-weight: 700; color: ${r.category === 'A' ? '#2563eb' : r.category === 'C' ? '#d97706' : '#16a34a'}">${escapeHtml(r.category)}</span></td>
                 </tr>
             `).join('');
 
@@ -1029,21 +1172,44 @@
             refreshSalesTable();
         }
 
-        // Initialize on page load
-        document.addEventListener('DOMContentLoaded', () => {
+        // Initialize on page load: render IndexedDB cache immediately, then refresh in background
+        document.addEventListener('DOMContentLoaded', async () => {
             updateShopUI();
-            // 1. Fetch current selected shop
-            fetchShopData(currentShop, false);
-            // 2. Pre-load other shop in background after 1.5 seconds for 0ms instant toggle!
-            const otherShop = currentShop === 'main' ? 'home' : 'main';
-            setTimeout(() => {
-                fetchShopData(otherShop, true);
+            const shopOnLoad = currentShop;
+            const persisted = await readIdbCache(shopOnLoad);
+            if (persisted && Array.isArray(persisted.records) && currentShop === shopOnLoad) {
+                cache[shopOnLoad] = persisted.records;
+                metaCache[shopOnLoad] = {
+                    exportedAt: persisted.exportedAt || '',
+                    sourceWarning: persisted.sourceWarning || null
+                };
+                applyShopData(shopOnLoad, persisted.records, metaCache[shopOnLoad]);
+                fetchShopData(shopOnLoad, true);
+            } else {
+                fetchShopData(shopOnLoad, false);
+            }
+
+            // Only preload the lightweight Home shop (or uncached other shop) after 1.5s
+            const otherShop = shopOnLoad === 'main' ? 'home' : 'main';
+            setTimeout(async () => {
+                if (otherShop === 'home') {
+                    fetchShopData(otherShop, true);
+                } else {
+                    const otherPersisted = await readIdbCache(otherShop);
+                    if (otherPersisted && Array.isArray(otherPersisted.records)) {
+                        cache[otherShop] = otherPersisted.records;
+                        metaCache[otherShop] = {
+                            exportedAt: otherPersisted.exportedAt || '',
+                            sourceWarning: otherPersisted.sourceWarning || null
+                        };
+                    }
+                }
             }, 1500);
         });
 
-        // Re-check when window regains focus
+        // Re-check when window regains focus (throttled to avoid re-downloading 10+ MB on every tab switch)
         document.addEventListener('visibilitychange', () => {
-            if (!document.hidden) {
+            if (!document.hidden && (Date.now() - lastFetchAt[currentShop] > 90000)) {
                 fetchShopData(currentShop, true);
             }
         });
